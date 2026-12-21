@@ -11,6 +11,40 @@ THRESHOLD = 0.940
 FEATURE_ORDER = ["gender","age","hypertension","heart_disease",
                  "smoking_history","bmi","hbA1c_level","blood_glucose_level"]
 
+# ── Yes/No parsing ───────────────────────────────────────────────────────────
+# Order matters: an unsure answer is re-asked, a leading "yes"/"no" wins, then
+# any negation means No, and only then do positive words like "have" mean Yes.
+# (Checking "have" first read "I don't have it" as Yes.)
+_YN_UNSURE   = re.compile(r"\b(not sure|unsure|not certain|maybe|perhaps|no idea|idk|dunno|"
+                          r"don'?t know(?! of)|do not know(?! of)|can'?t remember|cannot remember|"
+                          r"don'?t remember|not that i remember)\b")
+_YN_LEAD_YES = re.compile(r"^\W*(yes|yeah|yea|yep|yup|ya|yh|y|sure|correct|affirmative)\b")
+_YN_LEAD_NO  = re.compile(r"^\W*(no|nope|nah|n|negative)\b")
+_YN_NEGATIVE = re.compile(r"\b(no|nope|nah|never|negative|not|none|nothing|neither|false)\b|n't\b|\bnt\b")
+_YN_PROCEED  = re.compile(r"\b(proceed|continue|skip|go ahead|move on|carry on|next)\b")
+_YN_POSITIVE = re.compile(r"\b(yes|yeah|yea|yep|yup|have|has|had|diagnosed|i do|positive|true|"
+                          r"correct|affirmative|sure)\b")
+
+UNSURE = "unsure"   # returned by _parse_yes_no when the user says they don't know
+
+def _parse_yes_no(text: str):
+    """Return 1 for Yes, 0 for No, UNSURE if the user doesn't know, None if unclear."""
+    t = text.lower().replace("\u2019", "'").replace("\u2018", "'").strip()
+    if not t:
+        return None
+    if _YN_UNSURE.search(t):
+        return UNSURE
+    if _YN_LEAD_YES.search(t):
+        return 1
+    if _YN_LEAD_NO.search(t):
+        return 0
+    if _YN_NEGATIVE.search(t):
+        return 0
+    if _YN_POSITIVE.search(t):
+        return 1
+    return None
+
+
 STEPS = [
     {
         "key":   "gender",
@@ -36,20 +70,23 @@ STEPS = [
         "key":   "hypertension",
         "ask":   "Have you ever been diagnosed with high blood pressure (hypertension)?",
         "hint":  "Please answer Yes or No.",
-        "parse": lambda t: (
-            1 if re.search(r'\b(yes|yeah|yep|yup|have|diagnosed|i do|positive|true)\b', t, re.I) else
-            0 if re.search(r'\b(no|nope|never|negative|don.?t|not)\b', t, re.I) else None
+        "unsure_tip": (
+            "A blood pressure check is quick and often free or low cost at a pharmacy, "
+            "chemist, clinic, primary health centre or community health worker."
         ),
+        "parse": _parse_yes_no,
         "display": lambda v: "Yes" if v == 1 else "No",
     },
     {
         "key":   "heart_disease",
         "ask":   "Have you ever been diagnosed with any heart disease or cardiovascular condition?",
         "hint":  "Please answer Yes or No.",
-        "parse": lambda t: (
-            1 if re.search(r'\b(yes|yeah|yep|yup|have|diagnosed|i do|positive|true)\b', t, re.I) else
-            0 if re.search(r'\b(no|nope|never|negative|don.?t|not)\b', t, re.I) else None
+        "unsure_tip": (
+            "If a health worker has never told you that you have a heart condition, the answer is "
+            "most likely No. Chest pain, breathlessness or swollen ankles are worth getting checked "
+            "at a clinic or health centre when you can."
         ),
+        "parse": _parse_yes_no,
         "display": lambda v: "Yes" if v == 1 else "No",
     },
     {
@@ -156,6 +193,8 @@ class ConversationEngine:
             "features": {},
             "done":     False,
             "retries":  0,
+            "awaiting_proceed": False,   # user said "not sure" and was offered Proceed
+            "unconfirmed": [],           # yes/no keys recorded as No because the user wasn't sure
         }
         return (
             "Hello! I'm RemiGuide, your personal diabetes risk screening assistant.\n\n"
@@ -188,6 +227,28 @@ class ConversationEngine:
                 }
 
         value = step["parse"](user_text)
+        unconfirmed = False
+
+        if value is UNSURE or (value is None and sess.get("awaiting_proceed")
+                               and _YN_PROCEED.search(user_text.lower())):
+            if value is None:
+                # The user chose to proceed without knowing: record No, flag it.
+                value, unconfirmed = 0, True
+            else:
+                sess["awaiting_proceed"] = True
+                sess["retries"] = 0
+                return {
+                    "text": (
+                        "If you are not sure, that's completely okay. "
+                        f"{step['unsure_tip']}\n\n"
+                        "You can still proceed without it. I'll record this as **No** for now "
+                        "(the most common answer in our data) and mark it as *not confirmed* in "
+                        "your results, so your score may be slightly lower than if the answer were Yes.\n\n"
+                        "Type **Yes** or **No** if you do know, or **Proceed** to continue."
+                    ),
+                    "features": sess["features"],
+                    "ready": False,
+                }
 
         if value is None:
             sess["retries"] += 1
@@ -202,6 +263,9 @@ class ConversationEngine:
 
         sess["features"][step["key"]] = value
         sess["retries"] = 0
+        sess["awaiting_proceed"] = False
+        if unconfirmed:
+            sess["unconfirmed"].append(step["key"])
         sess["step"] += 1
 
         if sess["step"] >= len(STEPS):
@@ -217,7 +281,7 @@ class ConversationEngine:
 
         next_step = STEPS[sess["step"]]
         encourage = _encourage(step_idx)
-        display   = step["display"](value)
+        display   = step["display"](value) + (" (not confirmed)" if unconfirmed else "")
 
         return {
             "text": f"{encourage}{step['key'].replace('_',' ').title()} recorded as: {display}\n\n---\n\n{next_step['ask']}",
@@ -225,7 +289,8 @@ class ConversationEngine:
             "ready": False,
         }
 
-    def get_result_commentary(self, features: dict, prediction: int, probability: float) -> str:
+    def get_result_commentary(self, features: dict, prediction: int, probability: float,
+                              unconfirmed: Optional[list] = None) -> str:
         pct    = probability * 100
         hba1c  = features.get("hbA1c_level", 0)
         gluc   = features.get("blood_glucose_level", 0)
@@ -282,7 +347,16 @@ class ConversationEngine:
             "Please consult a qualified healthcare provider for a formal diagnosis."
         )
 
-        return intro + factors_text + advice + disclaimer
+        unsure_text = ""
+        if unconfirmed:
+            names = " and ".join(k.replace("_", " ") for k in unconfirmed)
+            unsure_text = (
+                f"Note: you weren't sure about {names}, so it was recorded as No. "
+                "If you later find out the answer is Yes, please retake the assessment, "
+                "because your risk could be higher than shown.\n\n"
+            )
+
+        return intro + factors_text + unsure_text + advice + disclaimer
 
 
 engine = ConversationEngine()
@@ -1197,7 +1271,7 @@ function appendResultCard(result, features){
           <div class="rc-chip"><span>Glucose</span>${features.blood_glucose_level} mg/dL</div>
           <div class="rc-chip"><span>BMI</span>${features.bmi}</div>
           <div class="rc-chip"><span>Age</span>${features.age} yrs</div>
-          <div class="rc-chip"><span>Hypertension</span>${features.hypertension?'Yes':'No'}</div>
+          <div class="rc-chip"><span>Hypertension</span>${features.hypertension?'Yes':'No'}${(result.unconfirmed||[]).includes('hypertension')?' (not confirmed)':''}</div>
           <div class="rc-chip"><span>Smoking</span>${smokeV}</div>
         </div>
         <div class="rc-actions">
@@ -1316,8 +1390,8 @@ td:first-child{font-weight:500;color:#223;width:38%}
   <tr><td>Patient Name</td><td>${patName}</td><td>Self-reported</td></tr>
   <tr><td>Gender</td><td>${gendL}</td><td>Biological sex</td></tr>
   <tr><td>Age</td><td>${features.age} years</td><td>Risk increases significantly after 45</td></tr>
-  <tr><td>Hypertension</td><td>${features.hypertension?'Yes':'No'}</td><td>Associated with insulin resistance</td></tr>
-  <tr><td>Heart Disease</td><td>${features.heart_disease?'Yes':'No'}</td><td>Cardiovascular comorbidity</td></tr>
+  <tr><td>Hypertension</td><td>${features.hypertension?'Yes':'No'}${(result.unconfirmed||[]).includes('hypertension')?' (not confirmed)':''}</td><td>Associated with insulin resistance</td></tr>
+  <tr><td>Heart Disease</td><td>${features.heart_disease?'Yes':'No'}${(result.unconfirmed||[]).includes('heart_disease')?' (not confirmed)':''}</td><td>Cardiovascular comorbidity</td></tr>
   <tr><td>Smoking History</td><td>${smokeV}</td><td>Metabolic risk factor</td></tr>
   <tr><td>BMI</td><td>${features.bmi} kg/m2</td><td>${bmiStatus}</td></tr>
   <tr><td>HbA1c Level</td><td>${features.hbA1c_level}%</td><td>${hba1cStatus}</td></tr>
@@ -1378,8 +1452,8 @@ async def api_start(request: Request):
 
 QUICK_BTNS_MAP = {
     "gender":              ["Male", "Female"],
-    "hypertension":        ["Yes", "No"],
-    "heart_disease":       ["Yes", "No"],
+    "hypertension":        ["Yes", "No", "Not sure"],
+    "heart_disease":       ["Yes", "No", "Not sure"],
     "smoking_history":     ["Never", "Former", "Current", "Not current"],
     "bmi":                 [],
     "age":                 [],
@@ -1410,8 +1484,10 @@ async def api_chat(request: Request):
     if result["ready"] and result["features"]:
         try:
             pred = predict(result["features"])
+            unconfirmed = engine.sessions.get(sid, {}).get("unconfirmed", [])
+            pred["unconfirmed"] = list(unconfirmed)
             commentary = engine.get_result_commentary(
-                result["features"], pred["prediction"], pred["probability"]
+                result["features"], pred["prediction"], pred["probability"], unconfirmed
             )
             response_data["reply"]  = commentary
             response_data["result"] = pred
@@ -1437,4 +1513,4 @@ if __name__ == "__main__":
     print("|  RemiGuide starting on port 8000     |")
     print("|  Open: http://localhost:8000          |")
     print("+======================================+\n")
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=False)
+    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=False)
